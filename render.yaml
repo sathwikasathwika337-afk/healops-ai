@@ -3,8 +3,4 @@ services:
     name: healops-ai
     runtime: python
     buildCommand: pip install -r requirements.txt
-    startCommand: gunicorn app:app
-    healthCheckPath: /api/ping
-    envVars:
-      - key: PYTHON_VERSION
-        value: 3.11.9
+    startCommand: gunicorn app:app --workers 1 --threads 8 --timeout 60
