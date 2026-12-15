@@ -1,14 +1,19 @@
-# HEALOPS AI
+# HEALOPS AI — Website Reliability Monitor
 
-Bright responsive Flask + SQLite reliability demo.
+A Flask + SQLite prototype for monitoring public HTTP/HTTPS endpoints, storing check history, diagnosing common failure classes, and exporting reports.
 
-## Run
-`pip install -r requirements.txt`
-`python app.py`
-Open http://127.0.0.1:5000
+## Deploy on Render
+- Build: `pip install -r requirements.txt`
+- Start: `gunicorn app:app --workers 1 --threads 8 --timeout 120`
 
-## Deploy
-Use the included Render blueprint (`render.yaml`) or deploy as a Python web service with start command `gunicorn app:app --workers 1 --threads 8 --timeout 60`.
+## Features
+- Add and monitor public HTTP/HTTPS URLs (including custom paths and ports)
+- HTTP status, response latency, timestamp and basic diagnostics
+- Persistent SQLite check history, monitored URL list, summary metrics and CSV export
+- Manual re-check and remove website
+- Responsive dashboard
 
-## Scope
-Auto-healing applies only to in-memory simulated services. Public/third-party websites are not repaired. The assistant is a local rule-based demo, not a cloud LLM. Diagnostics are rule-based, not a trained AI model. Language selector changes key button labels; full translated content is a future enhancement. For production, add authentication, durable job queue, persistent database, monitoring probes, secrets management and authorized recovery integrations.
+## Important limits
+Monitoring is not the same as repairing. HEALOPS can monitor any reachable public URL, but cannot repair arbitrary third-party websites. Actual recovery requires explicit authorization and an integration with the site's hosting/platform or deployment controls. This version does not claim to perform external auto-repair. Checks are initiated by adding a URL or pressing Check; continuous scheduled monitoring requires a persistent worker/scheduler deployment.
+Private/local IP destinations are blocked to reduce SSRF risk. Redirects are not followed; add the destination URL separately.
+For durable production history on Render, attach a persistent disk and set `HEALOPS_DB` to a path on that disk, or migrate to managed PostgreSQL.
