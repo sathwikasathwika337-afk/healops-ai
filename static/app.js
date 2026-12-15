@@ -17,17 +17,17 @@ const serviceMeta={api:["API Gateway","api.acme.local · Port 8000","⌘","p"],d
 async function refresh(){
  try{
   const [health,summary,incidents,events]=await Promise.all([api("/api/health"),api("/api/summary"),api("/api/incidents"),api("/api/events")]);
-  renderHealth(health);renderSummary(summary);renderIncidents(incidents);renderEvents(events);renderPolicies(summary.policies);
+  renderHealth(health);renderSummary(summary);renderIncidents(incidents);renderEvents(events);renderPolicies(summary.policies);await loadSites();
   $("lastUpdated").textContent="Updated "+fmtDate(health.checked_at);
  }catch(err){$("globalState").textContent="Backend error: "+err.message;toast("Backend error: "+err.message)}
 }
 function renderHealth(data){
- $("healthyMetric").innerHTML=`${data.healthy}<small> / ${data.total}</small>`;
- $("healthyCaption").textContent=data.ok?t("healthy"):"One or more services need attention";
- $("healthyMeter").style.width=(data.healthy/data.total*100)+"%";
- $("serviceCount").textContent=`${data.healthy} / ${data.total} HEALTHY`;
- $("globalState").innerHTML=data.ok?"<i></i> "+t("healthy"):"<span style='color:#f2bd69'>● Service attention required</span>";
- $("serviceList").innerHTML=Object.entries(data.services).map(([key,s])=>{const m=serviceMeta[key],cls=s.status==="Operational"?"":s.status==="Degraded"?"warn":"bad";return `<div class="service"><div class="service-icon ${m[3]}">${m[2]}</div><div class="service-copy"><b>${s.name}</b><small>${m[1]}</small></div><div class="latency">${s.latency?`${s.latency} ms`:"—"}</div><span class="status ${cls}">${s.status}</span></div>`}).join("");
+ $("healthyMetric").innerHTML=`—<small> / —</small>`;
+ $("healthyCaption").textContent="Add websites to begin monitoring";
+ $("healthyMeter").style.width="0%";
+ $("serviceCount").textContent="NO URLS ADDED";
+ $("globalState").textContent="● Waiting for websites";
+ $("serviceList").innerHTML='<div class="empty"><b>No monitored websites</b>Add a public URL in Website Error Scanner to see live results here.</div>';
 }
 function renderSummary(s){
  $("activeMetric").textContent=s.active_incidents;$("recoveredMetric").textContent=s.recovered_incidents;$("rateMetric").innerHTML=`${s.recovery_rate}<small>%</small>`;
@@ -104,16 +104,17 @@ function applyLanguage(lang){
  $("voiceStatus").textContent=state.listening?d.listening:d.ready;$("voiceStart").textContent=state.listening?d.stop:d.start;
 }
 function applyTheme(theme){state.theme=theme;document.body.classList.remove("theme-light","theme-midnight","theme-vibrant");if(theme!=="aurora")document.body.classList.add("theme-"+theme);localStorage.setItem("healops-theme",theme)}
-async function scanWebsite(){
- const input=$("scanUrl"),btn=$("scanBtn"),out=$("scanResult");
- const url=input.value.trim(); if(!url){out.textContent="Enter a website URL first.";return}
- btn.disabled=true;btn.textContent="Scanning…";out.className="scan-result loading";out.textContent="Connecting to public website and checking HTTP response…";
- try{const result=await api("/api/scan-url",{method:"POST",body:JSON.stringify({url})});
- const good=result.status<400;out.className="scan-result "+(good?"healthy":"problem");
- out.innerHTML=`<div class="scan-top"><strong>${result.severity}: ${result.issue}</strong><span>HTTP ${result.status}</span></div><div class="scan-stats"><span>Response time <b>${result.response_ms} ms</b></span><span>Reachable <b>${result.status<500?"Yes":"Server error"}</b></span></div><p>${result.recommendation}</p><small>${result.url}</small>`;
- toast(`Scan complete: HTTP ${result.status}`);
- }catch(e){out.className="scan-result problem";out.textContent=e.message;toast("Website scan failed")}finally{btn.disabled=false;btn.textContent="⌕ Scan website"}
+async function loadSites(){
+ const list=$("siteList");if(!list)return;
+ try{const sites=await api("/api/sites");if(!sites.length){list.innerHTML='<div class="empty"><b>No websites added yet</b>Add a URL above, then select Scan All.</div>';$("healthyMetric").innerHTML='—<small> / —</small>';$("healthyCaption").textContent="No scan data yet";return;}
+ const healthy=sites.filter(x=>x.severity==="Healthy").length;$("healthyMetric").innerHTML=`${healthy}<small> / ${sites.length}</small>`;$("healthyCaption").textContent="Websites responding successfully";$("healthyMeter").style.width=(healthy/sites.length*100)+"%";$("serviceCount").textContent=`${healthy} / ${sites.length} HEALTHY`;
+ list.innerHTML=sites.map(x=>`<div class="site-row"><div class="site-copy"><b>${escapeHtml(x.url)}</b><small>${x.checked_at?`HTTP ${x.status??"—"} · ${x.response_ms??"—"} ms · ${fmtDate(x.checked_at)}`:"Not scanned yet"}</small></div><span class="status ${x.severity==="Healthy"?"":x.severity==="Warning"?"warn":"bad"}">${x.severity||"Pending"}</span><button class="site-remove" data-remove="${x.id}" title="Remove website">×</button></div>`).join("");
+ list.querySelectorAll("[data-remove]").forEach(b=>b.addEventListener("click",async()=>{try{await api(`/api/sites/${b.dataset.remove}`,{method:"DELETE"});await loadSites();toast("Website removed")}catch(e){toast(e.message)}}));
+ }catch(e){list.innerHTML=`<div class="empty">${escapeHtml(e.message)}</div>`}
 }
+function escapeHtml(v){return String(v??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]))}
+async function addWebsite(){const input=$("scanUrl"),btn=$("scanBtn"),url=input.value.trim();if(!url){toast("Enter a website URL");return}btn.disabled=true;btn.textContent="Adding…";try{await api("/api/sites",{method:"POST",body:JSON.stringify({url})});input.value="";await loadSites();toast("Website added. Press Scan All to check it.")}catch(e){toast(e.message)}finally{btn.disabled=false;btn.textContent="＋ Add website"}}
+async function scanAll(){const btn=$("scanAllBtn"),out=$("scanResult");btn.disabled=true;btn.textContent="Scanning…";out.hidden=false;out.className="scan-result loading";out.textContent="Checking all added public websites…";try{const data=await api("/api/sites/scan-all",{method:"POST",body:"{}"});await loadSites();out.className="scan-result";out.textContent=data.count?`Scan complete: ${data.results.filter(x=>x.severity==="Healthy").length} healthy of ${data.count} websites. Results saved in SQLite.`:"No websites to scan. Add a URL first.";await refresh()}catch(e){out.className="scan-result problem";out.textContent=e.message}finally{btn.disabled=false;btn.textContent="↻ Scan All"}}
 function init(){
  // Bind each simulator control directly after the page has loaded.
  document.querySelectorAll(".scenarios button[data-scenario]").forEach(button=>{
@@ -126,8 +127,9 @@ function init(){
    simulate(scenario).finally(()=>{button.disabled=false});
   });
  });
- $("scanBtn").addEventListener("click",scanWebsite);
- $("scanUrl").addEventListener("keydown",e=>{if(e.key==="Enter")scanWebsite()});
+ $("scanBtn").addEventListener("click",addWebsite);
+ $("scanAllBtn").addEventListener("click",scanAll);
+ $("scanUrl").addEventListener("keydown",e=>{if(e.key==="Enter")addWebsite()});
  $("recoverBtn").addEventListener("click",recover);
  $("closeModal").addEventListener("click",()=>{$("modal").classList.remove("show");state.incidentId=null});
  $("closeReport").addEventListener("click",()=>{$("modal").classList.remove("show");state.incidentId=null});
@@ -143,7 +145,7 @@ function init(){
  applyLanguage("en");
  // Show a useful diagnostic if JS is running and controls are wired.
  document.documentElement.dataset.healopsJs="ready";
- refresh();setInterval(refresh,7000);
+ refresh();setInterval(()=>{api("/api/sites").then(loadSites).catch(()=>{});},30000);
 }
 window.addEventListener("error",e=>{console.error("HEALOPS UI error:",e.message);toast("UI error: "+e.message)});
 if(document.readyState==="loading")document.addEventListener("DOMContentLoaded",init);else init();

@@ -65,6 +65,16 @@ def init_db():
         conn.execute("""CREATE TABLE IF NOT EXISTS settings (
             key TEXT PRIMARY KEY, value INTEGER NOT NULL
         )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS monitored_sites (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, url TEXT NOT NULL UNIQUE,
+            status INTEGER, severity TEXT, response_ms INTEGER, issue TEXT,
+            recommendation TEXT, checked_at TEXT
+        )""")
+        conn.execute("""CREATE TABLE IF NOT EXISTS site_scans (
+            id INTEGER PRIMARY KEY AUTOINCREMENT, site_id INTEGER NOT NULL,
+            url TEXT NOT NULL, status INTEGER, severity TEXT, response_ms INTEGER,
+            issue TEXT, checked_at TEXT NOT NULL
+        )""")
         for key, value in POLICIES.items():
             conn.execute("INSERT OR IGNORE INTO settings(key,value) VALUES(?,?)", (key, int(value)))
 
@@ -100,7 +110,7 @@ def summary():
         active = conn.execute("SELECT COUNT(*) n FROM incidents WHERE status='Active'").fetchone()["n"]
         recovered = conn.execute("SELECT COUNT(*) n FROM incidents WHERE status='Recovered'").fetchone()["n"]
         avg = conn.execute("SELECT AVG(duration_ms) n FROM incidents WHERE duration_ms IS NOT NULL").fetchone()["n"]
-    rate = round((recovered / (recovered + active)) * 100) if recovered + active else 100
+    rate = round((recovered / (recovered + active)) * 100) if recovered + active else 0
     return jsonify({"total_incidents": total, "active_incidents": active,
                     "recovered_incidents": recovered, "recovery_rate": rate,
                     "avg_recovery_ms": round(avg) if avg else None,
@@ -195,45 +205,116 @@ def reset():
     return jsonify({"ok": True, "message": "Demo reset. All simulated services are healthy."})
 
 
+def normalize_public_url(raw):
+    raw = (raw or "").strip()
+    if not raw:
+        raise ValueError("Enter a website URL.")
+    if not raw.startswith(("http://", "https://")):
+        raw = "https://" + raw
+    parsed = urlparse(raw)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname or parsed.username or parsed.password:
+        raise ValueError("Enter a valid public http or https URL.")
+    addresses = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
+    if not addresses:
+        raise ValueError("Website host could not be resolved.")
+    for item in addresses:
+        if not ipaddress.ip_address(item[4][0]).is_global:
+            raise ValueError("For safety, only publicly reachable websites can be scanned.")
+    return raw, parsed
+
+def perform_public_scan(raw):
+    raw, parsed = normalize_public_url(raw)
+    req = Request(raw, headers={"User-Agent": "HEALOPS-Monitor/1.0"}, method="GET")
+    started = time.perf_counter()
+    try:
+        with urlopen(req, timeout=7) as response:
+            status = response.status
+            response.read(1024)
+    except HTTPError as exc:
+        status = exc.code
+    elapsed = round((time.perf_counter() - started) * 1000)
+    if status >= 500:
+        issue, severity, recommendation = "Server-side error", "Critical", "Check application logs, upstream services and server health."
+    elif status >= 400:
+        issue, severity, recommendation = "Client/request error", "Warning", "Check the URL, route, permissions and requested resource."
+    elif status >= 300:
+        issue, severity, recommendation = "Redirect response", "Info", "Review redirect destination and redirect chain."
+    else:
+        issue, severity, recommendation = "No HTTP error detected", "Healthy", "Endpoint responded successfully. This checks HTTP availability, not internal application health."
+    return {"url": raw, "status": status, "response_ms": elapsed, "issue": issue,
+            "severity": severity, "recommendation": recommendation, "reachable": status < 500}
+
 @app.post("/api/scan-url")
 def scan_url():
     data = request.get_json(silent=True) or {}
-    raw = (data.get("url") or "").strip()
-    if not raw:
-        return jsonify({"error": "Enter a website URL."}), 400
-    if not raw.startswith(("http://", "https://")):
-        raw = "https://" + raw
     try:
-        parsed = urlparse(raw)
-        if parsed.scheme not in ("http", "https") or not parsed.hostname:
-            raise ValueError("Enter a valid http or https URL.")
-        # Only scan public hosts; block localhost and private/internal network targets.
-        addresses = socket.getaddrinfo(parsed.hostname, parsed.port or (443 if parsed.scheme == "https" else 80), type=socket.SOCK_STREAM)
-        for item in addresses:
-            ip = ipaddress.ip_address(item[4][0])
-            if not ip.is_global:
-                return jsonify({"error": "For safety, only publicly reachable websites can be scanned."}), 400
-        req = Request(raw, headers={"User-Agent": "HEALOPS-Monitor/1.0"}, method="GET")
-        started = time.perf_counter()
-        try:
-            with urlopen(req, timeout=7) as response:
-                status = response.status
-                response.read(1024)
-        except HTTPError as exc:
-            status = exc.code
-        elapsed = round((time.perf_counter() - started) * 1000)
-        if status >= 500:
-            issue, severity, recommendation = "Server-side error", "Critical", "Check application logs, upstream services and server health."
-        elif status >= 400:
-            issue, severity, recommendation = "Client/request error", "Warning", "Check the URL, route, permissions and requested resource."
-        elif status >= 300:
-            issue, severity, recommendation = "Redirect response", "Info", "Review redirect destination and redirect chain."
-        else:
-            issue, severity, recommendation = "No HTTP error detected", "Healthy", "Endpoint responded successfully. Continue monitoring latency and application-level behavior."
-        event("error" if status >= 400 else "info", "URL_SCAN", f"Scanned {parsed.hostname}: HTTP {status} ({elapsed} ms).")
-        return jsonify({"url": raw, "status": status, "response_ms": elapsed, "issue": issue, "severity": severity, "recommendation": recommendation, "reachable": status < 500})
+        result = perform_public_scan(data.get("url"))
+        event("error" if result["status"] >= 400 else "info", "URL_SCAN",
+              f"Scanned {urlparse(result['url']).hostname}: HTTP {result['status']} ({result['response_ms']} ms).")
+        return jsonify(result)
     except (ValueError, socket.gaierror, URLError, TimeoutError, OSError) as exc:
-        return jsonify({"error": "Could not reach this website. Check the URL or try again. " + str(exc)[:140]}), 400
+        return jsonify({"error": "Could not scan this public website: " + str(exc)[:140]}), 400
+
+@app.get("/api/sites")
+def list_sites():
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM monitored_sites ORDER BY id DESC").fetchall()
+    return jsonify([dict(r) for r in rows])
+
+@app.post("/api/sites")
+def add_site():
+    data = request.get_json(silent=True) or {}
+    try:
+        raw, parsed = normalize_public_url(data.get("url"))
+        with db() as conn:
+            cur = conn.execute("INSERT OR IGNORE INTO monitored_sites(url) VALUES(?)", (raw,))
+            row = conn.execute("SELECT * FROM monitored_sites WHERE url=?", (raw,)).fetchone()
+        if cur.rowcount:
+            event("info", "MONITOR", f"Added website monitor: {parsed.hostname}")
+        return jsonify(dict(row)), 201 if cur.rowcount else 200
+    except sqlite3.IntegrityError:
+        return jsonify({"error": "This website is already on your monitoring list."}), 409
+    except (ValueError, socket.gaierror, OSError) as exc:
+        return jsonify({"error": str(exc)}), 400
+
+@app.delete("/api/sites/<int:site_id>")
+def delete_site(site_id):
+    with db() as conn:
+        conn.execute("DELETE FROM site_scans WHERE site_id=?", (site_id,))
+        cur = conn.execute("DELETE FROM monitored_sites WHERE id=?", (site_id,))
+    if not cur.rowcount:
+        return jsonify({"error": "Website not found."}), 404
+    event("info", "MONITOR", f"Removed website monitor #{site_id}")
+    return jsonify({"ok": True})
+
+@app.post("/api/sites/scan-all")
+def scan_all_sites():
+    with db() as conn:
+        sites = conn.execute("SELECT * FROM monitored_sites ORDER BY id").fetchall()
+    results = []
+    for site in sites:
+        try:
+            result = perform_public_scan(site["url"])
+        except Exception as exc:
+            result = {"url": site["url"], "status": None, "response_ms": None,
+                      "issue": str(exc)[:160], "severity": "Unreachable",
+                      "recommendation": "Check DNS, TLS, network access and the URL.", "reachable": False}
+        checked = now()
+        with db() as conn:
+            conn.execute("""UPDATE monitored_sites SET status=?,severity=?,response_ms=?,issue=?,recommendation=?,checked_at=? WHERE id=?""",
+                         (result["status"], result["severity"], result["response_ms"], result["issue"], result["recommendation"], checked, site["id"]))
+            conn.execute("""INSERT INTO site_scans(site_id,url,status,severity,response_ms,issue,checked_at) VALUES(?,?,?,?,?,?,?)""",
+                         (site["id"], site["url"], result["status"], result["severity"], result["response_ms"], result["issue"], checked))
+        event("error" if result["severity"] in ("Critical", "Unreachable", "Warning") else "info", "SITE_SCAN",
+              f"{urlparse(site['url']).hostname}: {result['severity']} · HTTP {result['status'] or '—'}")
+        results.append({"id": site["id"], **result, "checked_at": checked})
+    return jsonify({"results": results, "count": len(results)})
+
+@app.get("/api/sites/history")
+def site_history():
+    with db() as conn:
+        rows = conn.execute("SELECT * FROM site_scans ORDER BY id DESC LIMIT 50").fetchall()
+    return jsonify([dict(r) for r in rows])
 
 @app.get("/api/ping")
 def ping():
